@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: forecasting-backend
-          image: predictive-forecasting-backend:3.2
+          image: predictive-forecasting-backend:3.5
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080

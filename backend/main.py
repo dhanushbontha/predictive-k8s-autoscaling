@@ -1300,16 +1300,22 @@ class ExperimentComparisonResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Global Workload Generator State
+# Global Workload Generator & Collector State
 # ---------------------------------------------------------------------------
 
 _workload_process: Optional[subprocess.Popen] = None
+_collector_process: Optional[subprocess.Popen] = None
 _workload_meta: Dict[str, Any] = {
     "profile": None,
     "started_at": 0.0,
     "duration": 120,
     "user_count": 6,
+    "autoscaler_type": "hpa",
+    "output_file": None,
+    "is_running": False,
 }
+_workload_lock = threading.Lock()
+_workload_log_files: List[Any] = []
 
 
 # ---------------------------------------------------------------------------
@@ -2444,22 +2450,137 @@ def list_experiment_files(
     }
 
 
+def _terminate_process_tree(proc: Optional[subprocess.Popen], name: str, timeout: float = 3.0):
+    """Gracefully terminates a subprocess with SIGTERM, falling back to SIGKILL on timeout."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            logger.info(f"Terminating {name} (PID {proc.pid}) gracefully...")
+            proc.terminate()
+            if hasattr(proc, "wait"):
+                try:
+                    proc.wait(timeout=timeout)
+                except Exception:
+                    logger.warning(f"Process {name} did not exit within {timeout}s; force-killing...")
+                    if hasattr(proc, "kill"):
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+        exit_code = proc.poll()
+        logger.info(f"{name} exited with code {exit_code}")
+    except Exception as e:
+        logger.warning(f"Error terminating {name}: {e}")
+
+
+def _cleanup_workload_internal(reason: str = "finished"):
+    """
+    Centralized, thread-safe workload cleanup helper.
+    Ensures both Locust and collector processes are joined, log files closed,
+    and state transitions to idle.
+    """
+    global _workload_process, _collector_process, _workload_meta, _workload_log_files
+    with _workload_lock:
+        loc_proc = _workload_process
+        col_proc = _collector_process
+        _workload_process = None
+        _collector_process = None
+        log_files = list(_workload_log_files)
+        _workload_log_files = []
+
+    if loc_proc is not None:
+        _terminate_process_tree(loc_proc, "Locust workload", timeout=3.0)
+
+    if col_proc is not None:
+        _terminate_process_tree(col_proc, "Companion metrics collector", timeout=5.0)
+
+    for f in log_files:
+        try:
+            f.close()
+        except Exception:
+            pass
+
+    with _workload_lock:
+        _workload_meta["is_running"] = False
+    logger.info(f"Workload cleanup completed (reason: {reason}). Workload state is now idle.")
+
+
+def _workload_watchdog(duration: float, grace_period: float = 5.0):
+    """
+    Independent background watchdog thread.
+    Monitors process exit and enforces configured duration as a hard upper bound
+    without requiring frontend HTTP polling.
+    """
+    start_time = time.time()
+    hard_timeout = start_time + duration + grace_period
+
+    while True:
+        with _workload_lock:
+            loc_proc = _workload_process
+            col_proc = _collector_process
+
+        if loc_proc is None and col_proc is None:
+            break
+
+        now = time.time()
+        loc_done = (loc_proc is not None and loc_proc.poll() is not None)
+        timeout_reached = (now >= hard_timeout)
+
+        if loc_done:
+            logger.info(f"Workload watchdog: Locust completed naturally after {now - start_time:.1f}s.")
+            _cleanup_workload_internal(reason="natural_completion")
+            break
+        elif timeout_reached:
+            logger.warning(
+                f"Workload watchdog: Hard upper bound reached ({now - start_time:.1f}s >= {duration}s + {grace_period}s). "
+                "Enforcing automatic termination and collector CSV flush..."
+            )
+            _cleanup_workload_internal(reason="hard_timeout")
+            break
+
+        time.sleep(0.5)
+
+
 @app.get("/api/workload/status", response_model=WorkloadStatusResponse)
 def get_workload_status():
     """Returns live execution state of the background Locust workload runner."""
-    global _workload_process, _workload_meta
+    global _workload_process, _collector_process, _workload_meta
+    with _workload_lock:
+        loc_proc = _workload_process
+        col_proc = _collector_process
+        meta = dict(_workload_meta)
+
     is_running = False
     pid = None
     elapsed = 0.0
 
-    if _workload_process is not None:
-        poll_res = _workload_process.poll()
-        if poll_res is None:
-            is_running = True
-            pid = _workload_process.pid
-            elapsed = round(time.time() - _workload_meta.get("started_at", time.time()), 1)
+    if loc_proc is not None:
+        poll_res = loc_proc.poll()
+        now = time.time()
+        started_at = meta.get("started_at", now)
+        duration = float(meta.get("duration", 120))
+        elapsed = round(max(0.0, now - started_at), 1)
+
+        if poll_res is not None:
+            _cleanup_workload_internal(reason="natural_completion_poll")
+            elapsed = 0.0
+            is_running = False
+            pid = None
+        elif elapsed >= duration + 5.0:
+            logger.warning(f"Workload exceeded hard upper bound on status check ({elapsed}s >= {duration}s + 5.0s). Cleaning up.")
+            _cleanup_workload_internal(reason="hard_timeout_poll")
+            elapsed = 0.0
+            is_running = False
+            pid = None
         else:
-            _workload_process = None
+            is_running = True
+            pid = loc_proc.pid
+    elif col_proc is not None:
+        _cleanup_workload_internal(reason="orphaned_collector")
+        is_running = False
+        pid = None
 
     target_url = os.getenv("TARGET_APP_URL")
     if not target_url:
@@ -2470,12 +2591,12 @@ def get_workload_status():
 
     return WorkloadStatusResponse(
         is_running=is_running,
-        active_profile=_workload_meta.get("profile") if is_running else None,
+        active_profile=meta.get("profile") if is_running else None,
         pid=pid,
-        started_at_epoch=_workload_meta.get("started_at") if is_running else None,
+        started_at_epoch=meta.get("started_at") if is_running else None,
         elapsed_seconds=elapsed,
-        duration_seconds=_workload_meta.get("duration"),
-        user_count=_workload_meta.get("user_count"),
+        duration_seconds=int(round(float(meta["duration"]))) if meta.get("duration") is not None else None,
+        user_count=meta.get("user_count"),
         target_url=target_url,
         target_host=target_url,
     )
@@ -2484,27 +2605,41 @@ def get_workload_status():
 @app.post("/api/workload/start", response_model=WorkloadStatusResponse)
 def start_workload(req: WorkloadStartRequest):
     """
-    Securely starts a controlled Locust workload test for one of the 5 predefined profiles.
+    Securely starts a controlled Locust workload test for one of the 5 predefined profiles
+    and automatically starts collect_metrics.py to capture synchronized benchmark metrics.
     Does not allow arbitrary command execution.
     """
-    global _workload_process, _workload_meta
+    global _workload_process, _collector_process, _workload_meta, _workload_log_files
 
     allowed_profiles = ["stable", "gradual", "bursty", "periodic", "noisy"]
-    if req.profile.lower() not in allowed_profiles:
+    profile_lower = req.profile.lower()
+    if profile_lower not in allowed_profiles:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid profile '{req.profile}'. Allowed: {', '.join(allowed_profiles)}",
         )
 
-    if _workload_process is not None and _workload_process.poll() is None:
-        raise HTTPException(
-            status_code=409,
-            detail="A workload test is already running. Stop it before starting a new one.",
-        )
+    # Check for active running workload under lock
+    with _workload_lock:
+        if _workload_process is not None and _workload_process.poll() is None:
+            raise HTTPException(
+                status_code=409,
+                detail="A workload test is already running. Stop it before starting a new one.",
+            )
+        if _collector_process is not None and _collector_process.poll() is None:
+            raise HTTPException(
+                status_code=409,
+                detail="A metrics collection process is already active. Stop it before starting a new one.",
+            )
 
-    locustfile = BASE_DIR / "experiments" / "locustfile.py"
+    experiments_dir = BASE_DIR / "experiments"
+    locustfile = experiments_dir / "locustfile.py"
     if not locustfile.is_file():
         raise HTTPException(status_code=500, detail="locustfile.py not found in experiments directory.")
+
+    collector_script = experiments_dir / "collect_metrics.py"
+    if not collector_script.is_file():
+        raise HTTPException(status_code=500, detail="collect_metrics.py not found in experiments directory.")
 
     target_url = os.getenv("TARGET_APP_URL")
     if not target_url:
@@ -2513,15 +2648,53 @@ def start_workload(req: WorkloadStartRequest):
         else:
             target_url = "http://127.0.0.1:8000"
 
+    # Determine active autoscaler controlling target-app
+    # CPU HPA -> 'hpa', Predictive KEDA -> 'predictive'
+    ctrl_key, ctrl_name, keda_hpa, cpu_hpa = get_active_autoscaler_controller()
+    if ctrl_key == "cpu-hpa" or (cpu_hpa is not None and keda_hpa is None):
+        autoscaler_type = "hpa"
+    else:
+        # Default or active KEDA
+        autoscaler_type = "predictive"
+
+    results_dir = get_experiments_dir("results")
+    output_csv = results_dir / f"{autoscaler_type}_{profile_lower}.csv"
+
+    # Backup existing historical CSV if present before new run
+    if output_csv.exists() and output_csv.stat().st_size > 0:
+        backup_csv = results_dir / f"{autoscaler_type}_{profile_lower}_backup_{int(time.time())}.csv"
+        try:
+            import shutil
+            shutil.copy2(output_csv, backup_csv)
+            logger.info(f"Preserved prior experiment dataset at {backup_csv}")
+        except Exception as e:
+            logger.warning(f"Could not backup prior CSV {output_csv}: {e}")
+
+    prom_url = get_prometheus_url() or "http://127.0.0.1:9090"
+    collector_cmd = [
+        sys.executable,
+        str(collector_script),
+        "--autoscaler-type", autoscaler_type,
+        "--profile", profile_lower,
+        "--output", str(output_csv),
+        "--prometheus-url", prom_url,
+        "--interval", "2.0",
+        "--duration", str(float(req.duration) + 15.0),  # Allow buffer for full rampdown capture
+        "--pod-prefix", "target-app",
+        "--deployment-name", "target-app",
+        "--service-name", os.getenv("TARGET_SERVICE_NAME", "target-app-service"),
+        "--namespace", os.getenv("TARGET_NAMESPACE", "default"),
+    ]
+
     env = os.environ.copy()
-    env["WORKLOAD_PROFILE"] = req.profile.lower()
+    env["WORKLOAD_PROFILE"] = profile_lower
     env["EXPERIMENT_DURATION"] = str(req.duration)
     env["USER_COUNT"] = str(req.user_count)
     env["SPAWN_RATE"] = str(req.spawn_rate)
     env["TARGET_APP_URL"] = target_url
     env["TARGET_BASE_URL"] = target_url
 
-    cmd = [
+    locust_cmd = [
         sys.executable,
         "-m", "locust",
         "-f", str(locustfile),
@@ -2532,43 +2705,73 @@ def start_workload(req: WorkloadStartRequest):
         "--host", target_url,
     ]
 
+    # 1. Start collect_metrics.py first so early baseline/ramp samples are captured
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
+        col_log_path = results_dir / f"collector_{profile_lower}.log"
+        col_log_file = open(col_log_path, "a", encoding="utf-8")
+        with _workload_lock:
+            _workload_log_files.append(col_log_file)
+        col_proc = subprocess.Popen(
+            collector_cmd,
+            stdout=col_log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
         )
-        _workload_process = proc
-        _workload_meta = {
-            "profile": req.profile.lower(),
-            "started_at": time.time(),
-            "duration": req.duration,
-            "user_count": req.user_count,
-        }
-        logger.info(f"Started workload test '{req.profile}' (PID {proc.pid}) for {req.duration}s")
+        with _workload_lock:
+            _collector_process = col_proc
+        logger.info(f"Started metrics collector '{autoscaler_type}_{profile_lower}' (PID {col_proc.pid}) -> {output_csv}")
+    except Exception as e:
+        logger.error(f"Failed to start collect_metrics process: {e}")
+        with _workload_lock:
+            _collector_process = None
+        raise HTTPException(status_code=500, detail=f"Failed to start metrics collector: {e}") from e
+
+    # 2. Start Locust process
+    try:
+        loc_log_path = results_dir / f"locust_{profile_lower}.log"
+        loc_log_file = open(loc_log_path, "a", encoding="utf-8")
+        with _workload_lock:
+            _workload_log_files.append(loc_log_file)
+        loc_proc = subprocess.Popen(
+            locust_cmd,
+            stdout=loc_log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+            text=True,
+        )
+        with _workload_lock:
+            _workload_process = loc_proc
+            _workload_meta = {
+                "profile": profile_lower,
+                "started_at": time.time(),
+                "duration": req.duration,
+                "user_count": req.user_count,
+                "autoscaler_type": autoscaler_type,
+                "output_file": str(output_csv),
+                "is_running": True,
+            }
+        logger.info(f"Started workload test '{profile_lower}' (PID {loc_proc.pid}) for {req.duration}s")
     except Exception as e:
         logger.error(f"Failed to launch locust workload process: {e}")
+        _cleanup_workload_internal(reason="locust_launch_failed")
         raise HTTPException(status_code=500, detail=f"Failed to start workload process: {e}") from e
+
+    # 3. Start background watchdog monitor
+    watchdog = threading.Thread(
+        target=_workload_watchdog,
+        args=(float(req.duration), 5.0),
+        daemon=True,
+        name=f"workload-watchdog-{profile_lower}",
+    )
+    watchdog.start()
 
     return get_workload_status()
 
 
 @app.post("/api/workload/stop", response_model=WorkloadStatusResponse)
 def stop_workload():
-    """Cleanly terminates an active background Locust workload test."""
-    global _workload_process, _workload_meta
-    if _workload_process is not None and _workload_process.poll() is None:
-        try:
-            _workload_process.terminate()
-            _workload_process.wait(timeout=3.0)
-        except Exception:
-            try:
-                _workload_process.kill()
-            except Exception:
-                pass
-        logger.info("Workload test stopped manually by user.")
-    _workload_process = None
+    """Cleanly terminates both the active Locust workload runner and metrics collector."""
+    _cleanup_workload_internal(reason="manual_stop")
     return get_workload_status()
 
 

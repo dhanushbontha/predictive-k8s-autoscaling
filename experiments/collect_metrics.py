@@ -38,11 +38,13 @@ from typing import Any, Dict, List, Optional
 
 # Consistent 30-second measurement window for rate() and quantile queries
 DEFAULT_RATE_WINDOW = os.getenv("PROMETHEUS_RATE_WINDOW", "30s")
+# Maximum allowable Prometheus sample age before metrics are considered stale (45s freshness limit)
+DEFAULT_MAX_SAMPLE_AGE_SECONDS = float(os.getenv("METRICS_MAX_SAMPLE_AGE_SECONDS", "45.0"))
 
 # Standard Prometheus queries with proper multi-series aggregation and namespace isolation
 DEFAULT_QUERIES = {
-    # Pod CPU usage in cores across all target-app pods
-    "cpu_usage_cores": 'sum(rate(container_cpu_usage_seconds_total{{namespace="{namespace}", pod=~"{pod_prefix}.*"}}[{rate_window}]))',
+    # Pod CPU usage in cores across all target-app pods with 1m fallback for scrape jitter resilience
+    "cpu_usage_cores": 'sum(rate(container_cpu_usage_seconds_total{{namespace="{namespace}", pod=~"{pod_prefix}.*"}}[{rate_window}])) or sum(rate(container_cpu_usage_seconds_total{{namespace="{namespace}", pod=~"{pod_prefix}.*"}}[1m]))',
     # Pod memory working set in bytes
     "memory_working_set_bytes": 'sum(container_memory_working_set_bytes{{namespace="{namespace}", pod=~"{pod_prefix}.*"}})',
     # Running target pod count
@@ -73,6 +75,7 @@ REQUIRED_METRIC_KEYS = [
     "deployment_replicas",
     "hpa_current_replicas",
     "hpa_desired_replicas",
+    "http_work_rps",
 ]
 
 CSV_HEADERS = [
@@ -169,6 +172,7 @@ def collect_snapshot(
     service_name: str = "target-app-service",
     namespace: str = "default",
     rate_window: str = DEFAULT_RATE_WINDOW,
+    max_sample_age_seconds: float = DEFAULT_MAX_SAMPLE_AGE_SECONDS,
 ) -> Dict[str, Any]:
     """
     Collects a single point-in-time metrics snapshot across all defined PromQL queries.
@@ -229,6 +233,15 @@ def collect_snapshot(
             row["memory_working_set_mb"] = ""
     else:
         row["memory_working_set_mb"] = ""
+
+    # Explicit freshness check for target-app workload metrics using sample timestamp
+    # Uses Prometheus time() - max(timestamp(...)) to detect targets that stopped updating
+    staleness_query = f'time() - max(timestamp(http_requests_total{{namespace="{namespace}", job="{service_name}"}}))'
+    sample_age = client.query(staleness_query, aggregation_op="max")
+    if sample_age is not None and sample_age > max_sample_age_seconds:
+        missing_required = True
+        row["http_work_rps"] = ""
+        row["http_rps"] = ""
 
     # Determine collection status
     if not any_success:

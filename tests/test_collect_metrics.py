@@ -226,3 +226,199 @@ def test_resolve_output_path():
     expected = os.path.join("experiments", "results", "hpa_stable.csv")
     assert resolve_output_path(None, "hpa", "stable") == expected
     assert resolve_output_path("custom/metrics.csv", "hpa", "stable") == "custom/metrics.csv"
+
+
+def test_regression_empty_30s_cpu_rate_with_successful_1m_fallback():
+    """
+    Regression test: When Prometheus rate([30s]) returns empty for CPU due to
+    scrape jitter/timing (< 2 samples in range window), the PromQL query expression
+    uses 'or sum(rate(...[1m]))' to successfully retrieve the 1-minute fallback rate.
+    """
+    from experiments.collect_metrics import DEFAULT_QUERIES
+    cpu_query = DEFAULT_QUERIES["cpu_usage_cores"]
+    assert "or sum(rate(" in cpu_query
+    assert "[1m]" in cpu_query
+
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    def mock_query(promql, aggregation_op="sum"):
+        if "container_cpu_usage_seconds_total" in promql:
+            # Fallback returns valid 1m rate
+            return 0.354120
+        elif "container_memory_working_set_bytes" in promql:
+            return 52428800
+        elif "phase=\"Running\"" in promql:
+            return 2.0
+        elif "deployment_replicas" in promql or "kube_deployment_status_replicas" in promql:
+            return 2.0
+        elif "current_replicas" in promql or "desired_replicas" in promql:
+            return 2.0
+        elif "handler=\"/api/work\"" in promql:
+            return 10.5
+        elif "http_requests_total" in promql:
+            return 12.5
+        return None
+
+    mock_client.query.side_effect = mock_query
+    snapshot = collect_snapshot(mock_client)
+
+    assert snapshot["cpu_usage_cores"] == "0.354120"
+    assert snapshot["collection_status"] == "ok"
+
+
+def test_regression_missing_cpu_data_even_after_fallback():
+    """
+    Regression test: When CPU data is completely unavailable (even after fallback),
+    the collector must mark collection_status as 'partial' and leave cpu_usage_cores
+    as empty string without fabricating zeros.
+    """
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    def mock_query(promql, aggregation_op="sum"):
+        if "container_cpu_usage" in promql:
+            return None  # Total failure / unavailable
+        elif "container_memory_working_set_bytes" in promql:
+            return 52428800
+        elif "phase=\"Running\"" in promql:
+            return 2.0
+        elif "deployment_replicas" in promql or "kube_deployment_status_replicas" in promql:
+            return 2.0
+        elif "current_replicas" in promql or "desired_replicas" in promql:
+            return 2.0
+        elif "handler=\"/api/work\"" in promql:
+            return 10.5
+        elif "http_requests_total" in promql:
+            return 12.5
+        return None
+
+    mock_client.query.side_effect = mock_query
+    snapshot = collect_snapshot(mock_client)
+
+    assert snapshot["cpu_usage_cores"] == ""
+    assert snapshot["collection_status"] == "partial"
+
+
+def test_regression_missing_required_http_rps():
+    """
+    Regression test: When http_work_rps returns None (missing / uncollected),
+    collection_status must evaluate to 'partial' (not 'ok'), and http_work_rps
+    must be an empty string.
+    """
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    def mock_query(promql, aggregation_op="sum"):
+        if "handler=\"/api/work\"" in promql:
+            return None  # Missing HTTP work traffic
+        elif "container_cpu_usage" in promql:
+            return 0.25
+        elif "container_memory_working_set_bytes" in promql:
+            return 52428800
+        elif "phase=\"Running\"" in promql:
+            return 2.0
+        elif "deployment_replicas" in promql or "kube_deployment_status_replicas" in promql:
+            return 2.0
+        elif "current_replicas" in promql or "desired_replicas" in promql:
+            return 2.0
+        elif "http_requests_total" in promql:
+            return 15.0
+        return None
+
+    mock_client.query.side_effect = mock_query
+    snapshot = collect_snapshot(mock_client)
+
+    assert snapshot["http_work_rps"] == ""
+    assert snapshot["collection_status"] == "partial"
+
+
+def test_regression_genuine_zero_http_rps():
+    """
+    Regression test: Genuine zero traffic (0.0 RPS) must remain '0' and mark
+    the sample collection_status as 'ok'.
+    """
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    def mock_query(promql, aggregation_op="sum"):
+        if "status=~\"[45]..\"" in promql:
+            return 0.0
+        elif "handler=\"/api/work\"" in promql:
+            return 0.0  # Genuine 0.0 RPS
+        elif "container_cpu_usage" in promql:
+            return 0.15
+        elif "container_memory_working_set_bytes" in promql:
+            return 52428800
+        elif "phase=\"Running\"" in promql:
+            return 1.0
+        elif "deployment_replicas" in promql:
+            return 1.0
+        elif "current_replicas" in promql or "desired_replicas" in promql:
+            return 1.0
+        elif "http_requests_total" in promql:
+            return 0.0
+        return 0.0
+
+    mock_client.query.side_effect = mock_query
+    snapshot = collect_snapshot(mock_client)
+
+    assert snapshot["http_work_rps"] == "0"
+    assert snapshot["collection_status"] == "ok"
+
+
+def test_regression_no_carry_forward():
+    """
+    Regression test: The collector must not carry forward values from previous
+    iterations when subsequent Prometheus queries fail or return None.
+    """
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    # Sample 1: Successful sample
+    mock_client.query.return_value = 0.50
+    snap1 = collect_snapshot(mock_client)
+    assert snap1["cpu_usage_cores"] == "0.500000"
+    assert snap1["http_work_rps"] == "0.500000"
+
+    # Sample 2: Query fails and returns None
+    def mock_query_none(promql, aggregation_op="sum"):
+        return None
+
+    mock_client.query.side_effect = mock_query_none
+    snap2 = collect_snapshot(mock_client)
+    assert snap2["cpu_usage_cores"] == ""
+    assert snap2["http_work_rps"] == ""
+    assert snap2["collection_status"] == "no_data_or_unreachable"
+
+
+def test_regression_stale_data_handling():
+    """
+    Regression test: When Prometheus sample timestamp indicates that metrics
+    are older than max_sample_age_seconds (e.g. 60s > 45s threshold), stale
+    traffic must be detected and marked as 'partial'.
+    """
+    mock_client = MagicMock(spec=PrometheusClient)
+
+    def mock_query(promql, aggregation_op="sum"):
+        if "timestamp(" in promql:
+            return 65.0  # Sample is 65 seconds old (> 45s max threshold)
+        elif "container_cpu_usage" in promql:
+            return 0.25
+        elif "container_memory_working_set_bytes" in promql:
+            return 52428800
+        elif "phase=\"Running\"" in promql:
+            return 2.0
+        elif "deployment_replicas" in promql or "kube_deployment_status_replicas" in promql:
+            return 2.0
+        elif "current_replicas" in promql or "desired_replicas" in promql:
+            return 2.0
+        elif "handler=\"/api/work\"" in promql:
+            return 10.0
+        elif "http_requests_total" in promql:
+            return 10.0
+        return None
+
+    mock_client.query.side_effect = mock_query
+    snapshot = collect_snapshot(mock_client, max_sample_age_seconds=45.0)
+
+    # Workload traffic metrics must be cleared due to staleness and flagged partial
+    assert snapshot["http_work_rps"] == ""
+    assert snapshot["collection_status"] == "partial"
+
+
