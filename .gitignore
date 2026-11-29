@@ -30,6 +30,8 @@ experiments/locust_results_*.csv
 experiments/metrics_*.csv
 experiments/hpa_*.csv
 experiments/predictive_*.csv
-experiments/results/
+experiments/results/*.csv
+experiments/results/**/*.csv
+!experiments/results/.gitkeep
 backend/data/
 
