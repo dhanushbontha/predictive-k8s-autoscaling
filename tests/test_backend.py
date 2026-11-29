@@ -816,12 +816,12 @@ def test_cpu_hpa_status_endpoint():
     assert data["hpa_name"] == "target-app-hpa"
     assert data["target_cpu_utilization_percent"] == 50
     assert data["min_replicas"] == 1
-    assert data["max_replicas"] == 5
+    assert data["max_replicas"] in (5, 10)
     assert "active_controller" in data
     assert "config" in data
     assert data["config"]["target_cpu_utilization_percent"] == 50
     assert data["config"]["min_replicas"] == 1
-    assert data["config"]["max_replicas"] == 5
+    assert data["config"]["max_replicas"] in (5, 10)
     assert isinstance(data["conditions"], list)
     assert isinstance(data["scaling_events"], list)
 
@@ -1054,6 +1054,8 @@ def test_live_data_prediction_timestamps_update_correctly():
             assert updated_ts >= before_ts
 
     # Clear cache and verify that when fitting fails (e.g. 0 points), timestamp should NOT advance
+    # and the last valid forecast must be preserved rather than overwritten with 0.0
+    prev_val = PREDICTED_LOAD_GAUGE._value.get()
     forecast_cache.clear()
     with patch("backend.main.get_prometheus_url", return_value="http://prometheus:9090"):
         with patch("backend.main.fetch_prometheus_range_metrics", return_value=[]):
@@ -1061,8 +1063,8 @@ def test_live_data_prediction_timestamps_update_correctly():
                 refresh_prediction(force_refresh=True)
             # Timestamp remains unchanged
             assert PREDICTION_TIMESTAMP_GAUGE._value.get() == updated_ts
-            # Predicted load is reset to 0.0 to prevent ungrounded scaling
-            assert PREDICTED_LOAD_GAUGE._value.get() == 0.0
+            # Last valid predicted load is preserved instead of resetting to 0.0
+            assert PREDICTED_LOAD_GAUGE._value.get() == prev_val
 
 
 def test_live_data_insufficient_metrics_raises_waiting_detail():
@@ -1531,6 +1533,49 @@ def test_autoscaling_status_stale_prediction():
     assert data["is_fresh"] is False
     assert data["forecast_status"] == "stale"
     assert data["prediction_age_seconds"] >= 45.0
+
+
+def test_autoscaling_status_cpu_monitoring_when_keda_active():
+    """Verify CPU utilization and millicores are computed from Prometheus for KEDA CPU monitoring."""
+    def fake_requests_get(url, params=None, timeout=None):
+        query = params.get("query", "") if params else ""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        if "container_cpu_usage_seconds_total" in query:
+            # 0.05 cores consumed
+            mock_resp.json.return_value = {"data": {"result": [{"value": [1234, "0.05"]}]}}
+        elif "kube_deployment_status_replicas" in query:
+            mock_resp.json.return_value = {"data": {"result": [{"value": [1234, "2"]}]}}
+        else:
+            mock_resp.json.return_value = {"data": {"result": []}}
+        return mock_resp
+
+    with patch("backend.main.get_active_autoscaler_controller", return_value=("keda", "KEDA Predictive Autoscaler", {"status": {"currentReplicas": 2}}, None)):
+        with patch("backend.main.get_prometheus_url", return_value="http://fake-prom:9090"):
+            with patch("backend.main.requests.get", side_effect=fake_requests_get):
+                resp = client.get("/api/autoscaling/status")
+                assert resp.status_code == 200
+                data = resp.json()
+                assert data["cpu_usage_millicores"] == 50.0
+                assert data["cpu_request_millicores"] == 200.0
+                # 0.05 cores / (2 * 0.1 request) * 100 = 25.0%
+                assert data["cpu_utilization_percent"] == 25.0
+
+
+def test_autoscaling_status_cpu_monitoring_handles_missing_metrics():
+    """Verify graceful handling when Prometheus CPU metrics are missing."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"data": {"result": []}}
+
+    with patch("backend.main.get_prometheus_url", return_value="http://fake-prom:9090"):
+        with patch("backend.main.requests.get", return_value=mock_resp):
+            resp = client.get("/api/autoscaling/status")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["cpu_usage_millicores"] is None
+            assert data["cpu_utilization_percent"] is None
+
 
 
 

@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: forecasting-backend
-          image: predictive-forecasting-backend:2.4
+          image: predictive-forecasting-backend:3.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
@@ -35,11 +35,15 @@ spec:
             - name: QUERY_STEP
               value: "5s"
             - name: FORECAST_HORIZON_STEPS
-              value: "15"
+              value: "30"
             - name: FORECAST_CACHE_TTL_SECONDS
               value: "30"
             - name: PREDICTION_HORIZON_STEPS
-              value: "5"
+              value: "30"
+            - name: AUTO_REFRESH_AGGREGATION
+              value: "max"
+            - name: REFRESH_INTERVAL_SECONDS
+              value: "15"
           resources:
             requests:
               cpu: 250m

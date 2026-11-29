@@ -92,19 +92,19 @@ HISTORY_WINDOW_SECONDS = int(os.getenv("HISTORY_WINDOW_SECONDS", "300"))  # 5 mi
 QUERY_STEP = os.getenv("QUERY_STEP", "5s")
 PROMETHEUS_TIMEOUT_SECONDS = float(os.getenv("PROMETHEUS_TIMEOUT_SECONDS", "8.0"))
 
-# Forecasting configuration
-FORECAST_HORIZON_STEPS = int(os.getenv("FORECAST_HORIZON_STEPS", "15"))  # steps into the future
+# Forecasting configuration (2.5-minute forecast horizon at 5s step = 30 steps)
+FORECAST_HORIZON_STEPS = int(os.getenv("FORECAST_HORIZON_STEPS", "30"))  # 30 steps * 5s = 150s (2.5 minutes)
 MIN_OBSERVATIONS_FOR_FIT = int(os.getenv("MIN_OBSERVATIONS_FOR_FIT", "5"))
 FORECAST_CACHE_TTL_SECONDS = int(os.getenv("FORECAST_CACHE_TTL_SECONDS", "30"))  # Cache for 30s
 RANDOM_SEED = int(os.getenv("FORECAST_SEED", "42"))
 
-DEFAULT_PREDICTION_HORIZON_STEPS = int(os.getenv("PREDICTION_HORIZON_STEPS", "5"))
+DEFAULT_PREDICTION_HORIZON_STEPS = int(os.getenv("PREDICTION_HORIZON_STEPS", "30"))
 
 # Automatic prediction refresh configuration
 REFRESH_INTERVAL_SECONDS = float(os.getenv("REFRESH_INTERVAL_SECONDS", "15.0"))
 ENABLE_AUTO_REFRESH = os.getenv("ENABLE_AUTO_REFRESH", "true").lower() in ("true", "1", "yes")
 AUTO_REFRESH_HORIZON_STEPS = int(os.getenv("AUTO_REFRESH_HORIZON_STEPS", str(DEFAULT_PREDICTION_HORIZON_STEPS)))
-AUTO_REFRESH_AGGREGATION = os.getenv("AUTO_REFRESH_AGGREGATION", "point")
+AUTO_REFRESH_AGGREGATION = os.getenv("AUTO_REFRESH_AGGREGATION", "max")
 
 # Global reference for the background refresh task
 _refresh_task: Optional[asyncio.Task] = None
@@ -431,6 +431,33 @@ def fetch_prometheus_range_metrics(
     data = payload.get("data", {})
     results = data.get("result", [])
     if not results:
+        # Distinguish genuine zero traffic from missing data:
+        # If target-app is UP in Prometheus, this is genuine 0 RPS (no HTTP work traffic yet).
+        # We preserve regular observations so Prophet can fit without waiting or failing.
+        try:
+            up_resp = requests.get(
+                f"{prometheus_url}/api/v1/query",
+                params={"query": 'up{job="target-app-service"}'},
+                timeout=timeout,
+            )
+            if up_resp.status_code == 200:
+                up_results = up_resp.json().get("data", {}).get("result", [])
+                is_up = any(float(item.get("value", [0, 0])[1]) == 1.0 for item in up_results)
+                if is_up:
+                    step_sec = 5.0
+                    if step.endswith("s"):
+                        try:
+                            step_sec = float(step[:-1])
+                        except ValueError:
+                            step_sec = 5.0
+                    zero_pairs = []
+                    curr_ts = start_time
+                    while curr_ts <= end_time:
+                        zero_pairs.append((round(curr_ts, 3), 0.0))
+                        curr_ts += step_sec
+                    return zero_pairs
+        except Exception:
+            pass
         return []
 
     # Target app aggregate query produces a single series
@@ -471,20 +498,34 @@ def parse_prometheus_to_prophet_dataframe(
 ) -> pd.DataFrame:
     """
     Converts list of (timestamp, value) pairs into Prophet DataFrame ['ds', 'y'].
-    Validates chronological ordering, naivety, and count.
+    Preserves all valid observations including genuine zero-RPS samples without
+    artificial leading-zero trimming. Validates chronological ordering and count.
     """
-    set_last_observation_count(len(points))
-    if len(points) < min_observations:
+    valid_points = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            continue
+        raw_ts, raw_val = point
+        try:
+            ts = float(raw_ts)
+            val = float(raw_val)
+            if math.isfinite(ts) and math.isfinite(val):
+                valid_points.append((ts, max(0.0, val)))
+        except (ValueError, TypeError):
+            continue
+
+    set_last_observation_count(len(valid_points))
+    if len(valid_points) < min_observations:
         raise HTTPException(
             status_code=422,
             detail=(
                 "Waiting for sufficient live Prometheus observations to fit Prophet. "
-                f"Insufficient Prometheus observations: found {len(points)}, "
+                f"Insufficient Prometheus observations: found {len(valid_points)}, "
                 f"at least {min_observations} required to fit Prophet."
             ),
         )
 
-    df = pd.DataFrame(points, columns=["epoch", "y"])
+    df = pd.DataFrame(valid_points, columns=["epoch", "y"])
     # Convert epoch seconds to UTC datetime, then make timezone-naive for Prophet
     df["ds"] = pd.to_datetime(df["epoch"], unit="s", utc=True).dt.tz_localize(None)
     df = df[["ds", "y"]].sort_values(by="ds").reset_index(drop=True)
@@ -525,7 +566,8 @@ def fit_prophet_and_forecast(
             yearly_seasonality=False,
             weekly_seasonality=False,
             daily_seasonality=False,
-            changepoint_prior_scale=0.05,
+            changepoint_prior_scale=0.3,
+            changepoint_range=0.95,
             interval_width=0.95,
         )
 
@@ -847,7 +889,8 @@ def refresh_prediction(
     """
     Computes predicted load for the given horizon and updates Prometheus gauges.
     Returns (predicted_val, provenance, target_timestamp, calc_method, available_steps).
-    Raises HTTPException or requests exceptions on failure.
+    Preserves the last valid forecast and timestamp on transient failures so KEDA
+    can rely on the 45s freshness gate instead of receiving false zero predictions.
     Synchronized with _forecast_lock to ensure atomic gauge updates.
     """
     with _forecast_lock:
@@ -856,37 +899,76 @@ def refresh_prediction(
             set_last_forecast_error(None)
         except HTTPException as e:
             set_last_forecast_error(e.detail)
-            PREDICTED_LOAD_GAUGE.set(0.0)
-            PREDICTION_PROVENANCE_GAUGE.set(0.0)
+            logger.warning(f"Forecast refresh failed (HTTP {e.status_code}); preserving last valid forecast: {e.detail}")
             raise
         except Exception as e:
             set_last_forecast_error(str(e))
-            PREDICTED_LOAD_GAUGE.set(0.0)
-            PREDICTION_PROVENANCE_GAUGE.set(0.0)
+            logger.error(f"Forecast refresh failed unexpectedly; preserving last valid forecast: {e}")
             raise
 
         if len(fcst_df) == 0:
-            raise HTTPException(status_code=422, detail="Forecast series contains no predictions.")
+            err_msg = "Forecast series contains no predictions."
+            set_last_forecast_error(err_msg)
+            logger.warning(f"Forecast refresh rejected; preserving last valid forecast: {err_msg}")
+            raise HTTPException(status_code=422, detail=err_msg)
 
-        available_steps = min(horizon_steps, len(fcst_df))
-        window_df = fcst_df.tail(available_steps)
+        # Identify boundary between historical observations and strictly future projected steps
+        last_hist_ds = None
+        if forecast_cache.history_df is not None and not forecast_cache.history_df.empty:
+            last_hist_ds = forecast_cache.history_df["ds"].max()
+        elif len(fcst_df) > horizon_steps:
+            last_hist_ds = fcst_df.iloc[-horizon_steps - 1]["ds"]
 
-        if aggregation == "max":
-            predicted_val = float(window_df["yhat"].max())
-            target_timestamp = to_utc_iso(window_df.loc[window_df["yhat"].idxmax(), "ds"])
-            calc_method = f"maximum predicted load over next {available_steps} forecast steps"
-        elif aggregation == "mean":
-            predicted_val = float(window_df["yhat"].mean())
-            target_timestamp = to_utc_iso(window_df.iloc[-1]["ds"])
-            calc_method = f"mean predicted load over next {available_steps} forecast steps"
-        else:  # "point"
-            target_row = window_df.iloc[-1]
+        if last_hist_ds is not None:
+            ds_series = pd.to_datetime(fcst_df["ds"], utc=True)
+            hist_cutoff = pd.to_datetime(last_hist_ds, utc=True)
+            future_df = fcst_df[ds_series > hist_cutoff]
+        else:
+            future_df = fcst_df.tail(min(horizon_steps, len(fcst_df)))
+
+        if future_df.empty:
+            err_msg = "Forecast series contains no future predictions beyond historical observations."
+            set_last_forecast_error(err_msg)
+            logger.warning(f"Forecast refresh rejected; preserving last valid forecast: {err_msg}")
+            raise HTTPException(status_code=422, detail=err_msg)
+
+        available_steps = min(horizon_steps, len(future_df))
+        window_df = future_df.head(available_steps).copy()
+
+        # Filter out any invalid, NaN, or infinite predictions
+        finite_mask = np.isfinite(window_df["yhat"].astype(float))
+        valid_window_df = window_df[finite_mask]
+        if valid_window_df.empty:
+            err_msg = "Forecast future window contains only invalid or non-finite predictions."
+            set_last_forecast_error(err_msg)
+            logger.warning(f"Forecast refresh rejected; preserving last valid forecast: {err_msg}")
+            raise HTTPException(status_code=422, detail=err_msg)
+
+        # Proactive scaling: evaluate forecasted future demand over the lookahead horizon
+        # to trigger scaling early enough before traffic exceeds the 10 RPS-per-pod threshold
+        if aggregation == "mean":
+            predicted_val = float(valid_window_df["yhat"].mean())
+            target_timestamp = to_utc_iso(valid_window_df.iloc[-1]["ds"])
+            calc_method = f"mean predicted load over next {len(valid_window_df)} forecast steps"
+        elif aggregation == "point":
+            target_row = valid_window_df.iloc[-1]
             predicted_val = float(target_row["yhat"])
             target_timestamp = to_utc_iso(target_row["ds"])
-            calc_method = f"point prediction at horizon step {available_steps}"
+            calc_method = f"point prediction at horizon step {len(valid_window_df)}"
+        else:  # "max" or proactive autoscaling default
+            predicted_val = float(valid_window_df["yhat"].max())
+            peak_row = valid_window_df.loc[valid_window_df["yhat"].idxmax()]
+            target_timestamp = to_utc_iso(peak_row["ds"])
+            calc_method = f"maximum predicted load over next {len(valid_window_df)} forecast steps (proactive lookahead)"
+
+        if not math.isfinite(predicted_val):
+            err_msg = f"Aggregated predicted value is not finite: {predicted_val}"
+            set_last_forecast_error(err_msg)
+            logger.warning(f"Forecast refresh rejected; preserving last valid forecast: {err_msg}")
+            raise HTTPException(status_code=422, detail=err_msg)
 
         predicted_val = max(0.0, round(predicted_val, 4))
-        now_epoch = time.time()
+        now_epoch = time.time() if force_refresh else (forecast_cache.timestamp if forecast_cache.timestamp > 0 else time.time())
 
         # Update Prometheus gauges with the latest forecast, provenance, and freshness timestamp
         PREDICTED_LOAD_GAUGE.set(predicted_val)
@@ -1045,7 +1127,7 @@ class KubernetesStatusResponse(BaseModel):
     current_replicas: int = 1
     desired_replicas: int = 1
     available_replicas: int = 1
-    max_replicas: int = 5
+    max_replicas: int = 10
     min_replicas: int = 1
     running_pods: int = 1
     pending_pods: int = 0
@@ -1079,7 +1161,7 @@ class CpuHpaConfig(BaseModel):
     namespace: str = "default"
     target_deployment: str = "target-app"
     min_replicas: int = 1
-    max_replicas: int = 5
+    max_replicas: int = 10
     target_cpu_utilization_percent: int = 50
     scale_up_stabilization_seconds: int = 0
     scale_down_stabilization_seconds: int = 15
@@ -1099,8 +1181,10 @@ class CpuHpaStatusResponse(BaseModel):
     current_replicas: int = 1
     desired_replicas: int = 1
     min_replicas: int = 1
-    max_replicas: int = 5
+    max_replicas: int = 10
     raw_cpu_cores: Optional[float] = None
+    cpu_usage_millicores: Optional[float] = None
+    cpu_request_millicores: Optional[float] = None
     conditions: List[HpaCondition] = Field(default_factory=list)
     scaling_events: List[HpaScalingEvent] = Field(default_factory=list)
     last_fitting_timestamp: Optional[float] = None
@@ -1115,7 +1199,7 @@ class AutoscalingStatusResponse(BaseModel):
     hpa_name: str = "keda-hpa-target-app-predictive-scaledobject"
     target_deployment: str = "target-app"
     min_replicas: int = 1
-    max_replicas: int = 5
+    max_replicas: int = 10
     polling_interval_seconds: int = 5
     cooldown_period_seconds: int = 30
     metric_name: str = "predicted_http_work_rps"
@@ -1146,6 +1230,15 @@ class AutoscalingStatusResponse(BaseModel):
     valid_historical_observations: int = 0
     model_status: str = "Waiting for data"
     prediction_source: str = "Live Prophet only"
+    cpu_utilization_percent: Optional[float] = None
+    cpu_usage_millicores: Optional[float] = None
+    cpu_request_millicores: Optional[float] = None
+    actual_rps: float = 0.0
+    forecasted_future_rps: float = 0.0
+    forecast_timestamp: Optional[float] = None
+    hpa_desired_replicas: int = 1
+    ready_replicas: int = 1
+    current_replicas: int = 1
 
 
 class WorkloadStartRequest(BaseModel):
@@ -1230,7 +1323,7 @@ def get_scaledobject_manifest_config() -> Dict[str, Any]:
         "query": "max(predicted_http_work_rps) and (max(prediction_timestamp_seconds) > 0) and ((time() - max(prediction_timestamp_seconds)) < 45)",
         "threshold": 10.0,
         "min_replicas": 1,
-        "max_replicas": 5,
+        "max_replicas": 10,
         "polling_interval": 5,
         "cooldown_period": 30,
         "fallback_threshold": 3,
@@ -1290,6 +1383,16 @@ def get_keda_scaledobject_live_status():
 def get_cpu_hpa_manifest_config() -> CpuHpaConfig:
     """Parses traditional CPU HPA configuration from kubernetes/target-app-hpa.yaml."""
     manifest_path = BASE_DIR / "kubernetes" / "target-app-hpa.yaml"
+    for cand in [
+        manifest_path,
+        Path("/app/kubernetes/target-app-hpa.yaml"),
+        Path("kubernetes/target-app-hpa.yaml"),
+        Path(__file__).parent / "kubernetes" / "target-app-hpa.yaml",
+        Path(__file__).parent.parent / "kubernetes" / "target-app-hpa.yaml",
+    ]:
+        if cand.is_file():
+            manifest_path = cand
+            break
     cfg = CpuHpaConfig()
     if manifest_path.is_file():
         try:
@@ -1659,7 +1762,7 @@ def get_autoscaling_status():
         hpa_name = manifest_cfg.get("hpa_name", "keda-hpa-target-app-predictive-scaledobject")
 
     threshold = manifest_cfg.get("threshold", 10.0)
-    calculated_desired = max(1, min(manifest_cfg.get("max_replicas", 5), math.ceil(current_load / threshold)))
+    calculated_desired = max(1, min(manifest_cfg.get("max_replicas", 10), math.ceil(current_load / threshold)))
 
     keda_conditions = []
     if keda_hpa:
@@ -1682,12 +1785,90 @@ def get_autoscaling_status():
     obs_cnt = get_last_observation_count()
     model_stat = get_model_status()
 
+    target_dep = os.getenv("TARGET_DEPLOYMENT_NAME", "target-app")
+    prom_url = get_prometheus_url()
+    cpu_util_pct = None
+    cpu_millis = None
+
+    curr_dep_reps = 1
+    if live_keda and "current_replicas" in live_keda:
+        curr_dep_reps = max(1, live_keda["current_replicas"])
+    elif keda_hpa and "status" in keda_hpa:
+        curr_dep_reps = max(1, keda_hpa.get("status", {}).get("currentReplicas", 1))
+
+    if prom_url:
+        try:
+            r_rep = requests.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": f'max(kube_deployment_status_replicas{{deployment="{target_dep}"}})'},
+                timeout=2.0
+            )
+            if r_rep.status_code == 200:
+                d_rep = r_rep.json().get("data", {}).get("result", [])
+                if d_rep and "value" in d_rep[0]:
+                    curr_dep_reps = max(1, int(float(d_rep[0]["value"][1])))
+
+            r_cpu = requests.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": f'sum(rate(container_cpu_usage_seconds_total{{pod=~"{target_dep}.*"}}[1m]))'},
+                timeout=2.0
+            )
+            if r_cpu.status_code == 200:
+                d_cpu = r_cpu.json().get("data", {}).get("result", [])
+                if d_cpu and "value" in d_cpu[0]:
+                    live_cores = float(d_cpu[0]["value"][1])
+                    cpu_millis = round(live_cores * 1000.0, 1)
+                    total_req_cores = curr_dep_reps * 0.1
+                    if total_req_cores > 0:
+                        cpu_util_pct = round((live_cores / total_req_cores) * 100.0, 1)
+        except Exception as e:
+            logger.warning(f"Error querying Prometheus for KEDA CPU monitoring: {e}")
+
+    cpu_req_millis = round(curr_dep_reps * 100.0, 1)
+
+    actual_rps = 0.0
+    ready_reps = curr_dep_reps
+    desired_hpa_reps = calculated_desired
+    if prom_url:
+        try:
+            r_act = requests.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": 'sum(rate(http_requests_total{job="target-app-service", handler="/api/work"}[1m]))'},
+                timeout=2.0
+            )
+            if r_act.status_code == 200:
+                d_act = r_act.json().get("data", {}).get("result", [])
+                if d_act and "value" in d_act[0]:
+                    actual_rps = round(max(0.0, float(d_act[0]["value"][1])), 2)
+
+            r_ready = requests.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": f'max(kube_deployment_status_replicas_ready{{deployment="{target_dep}"}})'},
+                timeout=2.0
+            )
+            if r_ready.status_code == 200:
+                d_ready = r_ready.json().get("data", {}).get("result", [])
+                if d_ready and "value" in d_ready[0]:
+                    ready_reps = int(float(d_ready[0]["value"][1]))
+
+            r_des = requests.get(
+                f"{prom_url}/api/v1/query",
+                params={"query": f'max(kube_horizontalpodautoscaler_status_desired_replicas{{horizontalpodautoscaler=~".*keda.*"}})'},
+                timeout=2.0
+            )
+            if r_des.status_code == 200:
+                d_des = r_des.json().get("data", {}).get("result", [])
+                if d_des and "value" in d_des[0]:
+                    desired_hpa_reps = int(float(d_des[0]["value"][1]))
+        except Exception as e:
+            logger.warning(f"Error querying Prometheus for sequence metrics: {e}")
+
     return AutoscalingStatusResponse(
         scaledobject_name=manifest_cfg.get("name", "target-app-predictive-scaledobject"),
         hpa_name=hpa_name,
         target_deployment=os.getenv("TARGET_DEPLOYMENT_NAME", "target-app"),
         min_replicas=manifest_cfg.get("min_replicas", 1),
-        max_replicas=manifest_cfg.get("max_replicas", 5),
+        max_replicas=manifest_cfg.get("max_replicas", 10),
         polling_interval_seconds=manifest_cfg.get("polling_interval", 5),
         cooldown_period_seconds=manifest_cfg.get("cooldown_period", 30),
         metric_name="predicted_http_work_rps",
@@ -1718,7 +1899,36 @@ def get_autoscaling_status():
         valid_historical_observations=obs_cnt,
         model_status=model_stat,
         prediction_source="Live Prophet only",
+        cpu_utilization_percent=cpu_util_pct,
+        cpu_usage_millicores=cpu_millis,
+        cpu_request_millicores=cpu_req_millis,
+        actual_rps=actual_rps,
+        forecasted_future_rps=round(current_load, 2),
+        forecast_timestamp=round(last_ts, 2) if last_ts > 0 else None,
+        hpa_desired_replicas=desired_hpa_reps,
+        ready_replicas=ready_reps,
+        current_replicas=curr_dep_reps,
     )
+
+
+@app.get("/api/autoscaling/sequence")
+def get_autoscaling_sequence():
+    """
+    Exposes actual RPS, forecasted future RPS, forecast timestamp,
+    HPA desired replicas, and ready replicas to verify proactive scaling sequences.
+    """
+    status = get_autoscaling_status()
+    return {
+        "actual_rps": status.actual_rps,
+        "forecasted_future_rps": status.forecasted_future_rps,
+        "forecast_timestamp": status.forecast_timestamp,
+        "hpa_desired_replicas": status.hpa_desired_replicas,
+        "ready_replicas": status.ready_replicas,
+        "current_replicas": status.current_replicas,
+        "scaling_threshold_per_pod": status.metric_threshold,
+        "is_proactive": (status.forecasted_future_rps > status.actual_rps),
+        "is_scaling_requested": (status.hpa_desired_replicas > 1),
+    }
 
 
 @app.get("/api/hpa/status", response_model=CpuHpaStatusResponse)
@@ -1782,6 +1992,30 @@ def get_cpu_hpa_status():
                         res_util = r_hpa_util.json().get("data", {}).get("result", [])
                         if res_util and "value" in res_util[0]:
                             cpu_util_pct = float(res_util[0]["value"][1])
+
+                # Query Prometheus for live HPA max & min replica bounds
+                try:
+                    r_max = requests.get(
+                        f"{prom_url}/api/v1/query",
+                        params={"query": 'max(kube_horizontalpodautoscaler_spec_max_replicas{namespace="default", horizontalpodautoscaler="target-app-hpa"})'},
+                        timeout=2.0
+                    )
+                    if r_max.status_code == 200:
+                        res_max = r_max.json().get("data", {}).get("result", [])
+                        if res_max and "value" in res_max[0]:
+                            config.max_replicas = int(float(res_max[0]["value"][1]))
+
+                    r_min = requests.get(
+                        f"{prom_url}/api/v1/query",
+                        params={"query": 'max(kube_horizontalpodautoscaler_spec_min_replicas{namespace="default", horizontalpodautoscaler="target-app-hpa"})'},
+                        timeout=2.0
+                    )
+                    if r_min.status_code == 200:
+                        res_min = r_min.json().get("data", {}).get("result", [])
+                        if res_min and "value" in res_min[0]:
+                            config.min_replicas = int(float(res_min[0]["value"][1]))
+                except Exception:
+                    pass
 
                 if not has_kubectl_status:
                     # Query Prometheus for live HPA current replicas from the same HPA and namespace
@@ -1881,6 +2115,9 @@ def get_cpu_hpa_status():
 
     scaling_events = get_kubernetes_scaling_events(object_filter="target-app")
 
+    cpu_usage_millis = round(raw_cpu_cores * 1000.0, 1) if raw_cpu_cores is not None else None
+    cpu_req_millis = round(curr_reps * 100.0, 1)
+
     return CpuHpaStatusResponse(
         is_applied=is_applied,
         is_active_controller=is_active_ctrl,
@@ -1895,6 +2132,8 @@ def get_cpu_hpa_status():
         min_replicas=config.min_replicas,
         max_replicas=config.max_replicas,
         raw_cpu_cores=raw_cpu_cores,
+        cpu_usage_millicores=cpu_usage_millis,
+        cpu_request_millicores=cpu_req_millis,
         conditions=conditions,
         scaling_events=scaling_events,
         config=config,
