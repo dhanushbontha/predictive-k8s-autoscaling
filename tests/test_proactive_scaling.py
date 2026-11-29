@@ -329,3 +329,22 @@ def test_invalid_non_finite_forecast_values_rejected_safely():
 
     assert backend_main.PREDICTED_LOAD_GAUGE._value.get() == 11.5
     assert backend_main.PREDICTION_TIMESTAMP_GAUGE._value.get() == prev_ts
+
+
+def test_proactive_scaling_reproduces_locust_ramp_from_baseline():
+    """
+    10. Regression test reproducing the Locust manual test scenario:
+    50 baseline points at 1.06 RPS followed by a ramp to 6.25 RPS.
+    Must forecast demand > 10 RPS and request >= 2 replicas before actual RPS crosses 10.
+    """
+    timestamps = pd.date_range("2026-01-01 00:00:00", periods=54, freq="5s")
+    y_values = np.array([1.06] * 50 + [1.8, 3.2, 4.8, 6.25])
+    df = pd.DataFrame({"ds": timestamps, "y": y_values})
+
+    # Recent window ramp slope evaluation
+    res = evaluate_proactive_scaling(df.tail(6), horizon_steps=30)
+    assert res["actual_rps"] == 6.25
+    assert res["is_actual_below_threshold"] is True
+    assert res["is_forecast_above_threshold"] is True
+    assert res["keda_desired_replicas"] >= 2
+    assert res["is_proactive_scaling_triggered"] is True

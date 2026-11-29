@@ -7,6 +7,7 @@ import {
   Cpu,
   Database,
   ShieldCheck,
+  ShieldAlert,
   Play,
   ArrowUpRight,
   Info,
@@ -156,7 +157,7 @@ export default function Overview({
     autoscalingStatus?.desired_hpa_replicas ??
     1;
 
-  const maxReplicas = k8sStatus?.max_replicas ?? autoscalingStatus?.max_replicas ?? 5;
+  const maxReplicas = k8sStatus?.max_replicas ?? autoscalingStatus?.max_replicas ?? 10;
 
   // CPU and Memory utilization
   const cpuHpaPercent =
@@ -292,10 +293,21 @@ export default function Overview({
               ? `/ 50% target`
               : `/ ${memFormatted} MiB`
           }
+          badge={
+            isCpuHpaMode ? (
+              <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                Active Scaler Metric (50%)
+              </span>
+            ) : (
+              <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
+                CPU Monitoring Only
+              </span>
+            )
+          }
           subtitle={
             isCpuHpaMode
-              ? `Actual CPU: ${cpuHpaPercent !== null ? `${cpuHpaPercent}%` : `${cpuPercent}%`} (Target: 50%) · ${memFormatted} MiB RAM`
-              : `${cpuPercent}% CPU · ${memPercent}% RAM`
+              ? `Actual CPU: ${cpuHpaPercent !== null ? `${cpuHpaPercent}%` : `${cpuPercent}%`} (Target: 50%) · ${cpuMillicores}m consumed (${currentReplicas * 100}m req) · ${memFormatted} MiB RAM`
+              : `${cpuPercent}% CPU (${cpuMillicores}m consumed / ${currentReplicas * 100}m request) · ${memFormatted} MiB RAM`
           }
           icon={Cpu}
           variant="cyan"

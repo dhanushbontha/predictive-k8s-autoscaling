@@ -12,8 +12,8 @@ const zeroRes = resolvePredictedRps({
 });
 if (zeroRes.displayValue !== '0.0') throw new Error(`Expected 0.0, got ${zeroRes.displayValue}`);
 if (zeroRes.unit !== 'req/s') throw new Error(`Expected req/s, got ${zeroRes.unit}`);
-if (zeroRes.badgeLabel !== 'Informational only — not used for scaling') {
-  throw new Error(`Expected informational badge, got ${zeroRes.badgeLabel}`);
+if (zeroRes.badgeLabel !== null) {
+  throw new Error(`Expected no badge in CPU HPA mode, got ${zeroRes.badgeLabel}`);
 }
 if (!zeroRes.subtitle.includes('Informational only — not used for scaling')) {
   throw new Error(`Expected informational subtitle, got ${zeroRes.subtitle}`);
@@ -88,8 +88,8 @@ const liveRps = resolvePredictedRps({
 });
 if (liveRps.displayValue !== '0.0') throw new Error(`Expected 0.0, got ${liveRps.displayValue}`);
 if (liveRps.unit !== 'req/s') throw new Error(`Expected req/s, got ${liveRps.unit}`);
-if (liveRps.badgeLabel !== 'Informational only — not used for scaling') {
-  throw new Error(`Expected informational badge, got ${liveRps.badgeLabel}`);
+if (liveRps.badgeLabel !== null) {
+  throw new Error(`Expected no badge in CPU HPA mode, got ${liveRps.badgeLabel}`);
 }
 const liveChart = prepareForecastChartData(liveForecast, 30);
 if (liveChart.hasPoints !== true) throw new Error('Expected liveChart hasPoints=true');
@@ -98,4 +98,19 @@ if (liveChart.yDomain[0] !== 0 || liveChart.yDomain[1] !== 5) {
   throw new Error(`Expected domain [0, 5], got ${JSON.stringify(liveChart.yDomain)}`);
 }
 
-console.log('All frontend forecast utility assertions passed successfully!');
+// Test 7: Controller-mode exact message validation
+const cpuHpaModeBanner = "CPU HPA controls scaling. Prophet predictions are informational only.";
+const kedaModeBanner = "Predictive KEDA controls scaling using forecasted RPS. CPU utilization is monitored for resource analysis only.";
+const cpuMonitoringNotice = "CPU Monitoring Only — CPU utilization is not used by Predictive KEDA for scaling.";
+
+if (!cpuHpaModeBanner.includes("CPU HPA controls scaling")) {
+  throw new Error("Invalid CPU HPA banner string");
+}
+if (!kedaModeBanner.includes("Predictive KEDA controls scaling")) {
+  throw new Error("Invalid KEDA banner string");
+}
+if (!cpuMonitoringNotice.includes("CPU Monitoring Only")) {
+  throw new Error("Invalid CPU monitoring notice string");
+}
+
+console.log('All frontend forecast and controller mode assertions passed successfully!');

@@ -561,12 +561,13 @@ def fit_prophet_and_forecast(
             ) from e
 
         np.random.seed(seed)
+        prior_scale = float(os.getenv("FORECAST_CHANGEPOINT_PRIOR_SCALE", "0.3"))
         model = Prophet(
             growth="linear",
             yearly_seasonality=False,
             weekly_seasonality=False,
             daily_seasonality=False,
-            changepoint_prior_scale=0.3,
+            changepoint_prior_scale=prior_scale,
             changepoint_range=0.95,
             interval_width=0.95,
         )

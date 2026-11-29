@@ -104,7 +104,7 @@ export function resolvePredictedRps({
   let variant = 'cyan';
 
   if (isCpuHpaMode) {
-    badgeLabel = 'Informational only — not used for scaling';
+    badgeLabel = null;
     variant = isAvailable ? 'purple' : 'amber';
     if (!isAvailable) {
       subtitle =

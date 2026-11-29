@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   Info,
   TrendingUp,
+  Cpu,
 } from 'lucide-react';
 import MetricCard from '../components/MetricCard';
 import StatusBadge from '../components/StatusBadge';
@@ -64,7 +65,7 @@ export default function Autoscaling({
 
   const metricThreshold = autoscalingStatus?.metric_threshold || 10.0;
   const minReplicas = autoscalingStatus?.min_replicas || k8sStatus?.min_replicas || 1;
-  const maxReplicas = autoscalingStatus?.max_replicas || k8sStatus?.max_replicas || 5;
+  const maxReplicas = autoscalingStatus?.max_replicas || k8sStatus?.max_replicas || 10;
   const currentReplicas = k8sStatus?.current_replicas ?? k8sStatus?.available_replicas ?? 1;
   const desiredReplicas = autoscalingStatus?.desired_hpa_replicas ?? k8sStatus?.desired_replicas ?? currentReplicas;
 
@@ -151,8 +152,8 @@ export default function Autoscaling({
           )}
           <span className="font-medium">
             {isCpuHpaMode
-              ? 'KEDA is inactive — CPU HPA controls target-app.'
-              : 'KEDA ACTIVE — Predictive Autoscaler actively controls Deployment/target-app based on predicted RPS.'}
+              ? 'CPU HPA controls scaling. Prophet predictions are informational only.'
+              : 'Predictive KEDA controls scaling using forecasted RPS. CPU utilization is monitored for resource analysis only.'}
           </span>
         </div>
         <span className="text-[11px] font-mono text-slate-400 shrink-0">
@@ -167,9 +168,9 @@ export default function Autoscaling({
           value={predInfo.displayValue}
           unit={predInfo.unit}
           badge={
-            predInfo.badgeLabel ? (
-              <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-400 border border-purple-500/30">
-                {predInfo.badgeLabel}
+            isKedaMode ? (
+              <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                Active Scaling Metric
               </span>
             ) : null
           }

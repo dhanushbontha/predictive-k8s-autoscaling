@@ -74,37 +74,42 @@ export default function MetricCard({
 
   return (
     <div
-      className={`relative bg-slate-900/60 backdrop-blur-sm border ${style.border} rounded-xl p-3.5 sm:p-4.5 transition-all duration-300 hover:shadow-lg hover:shadow-black/40 overflow-hidden group min-w-0 ${className}`}
+      className={`relative bg-slate-900/60 backdrop-blur-sm border ${style.border} rounded-xl p-3.5 sm:p-4.5 transition-all duration-300 hover:shadow-lg hover:shadow-black/40 overflow-hidden group min-w-0 min-h-[160px] flex flex-col justify-between ${className}`}
     >
       {/* Subtle background glow */}
       <div
         className={`absolute inset-0 bg-gradient-to-br ${style.glow} opacity-50 pointer-events-none`}
       />
 
-      <div className="relative z-10 flex items-start justify-between gap-2 mb-3">
-        <div className="flex flex-col min-w-0 flex-1">
-          <span className="text-xs font-medium uppercase tracking-normal text-slate-400 leading-snug truncate">
-            {title}
-          </span>
-          {badge && <div className="mt-1">{badge}</div>}
-        </div>
-        {Icon && (
-          <div
-            className={`p-2 rounded-lg border ${style.iconBg} flex items-center justify-center transition-transform group-hover:scale-105 duration-200 shrink-0 ml-1`}
-          >
-            <Icon className="w-4 h-4" />
+      <div>
+        <div className="relative z-10 flex items-start justify-between gap-2 mb-3">
+          <div className="flex flex-col min-w-0 flex-1">
+            <span
+              className="text-xs font-medium uppercase tracking-normal text-slate-400 leading-snug break-words whitespace-normal"
+              title={typeof title === 'string' ? title : undefined}
+            >
+              {title}
+            </span>
+            {badge && <div className="mt-1">{badge}</div>}
           </div>
-        )}
-      </div>
+          {Icon && (
+            <div
+              className={`p-2 rounded-lg border ${style.iconBg} flex items-center justify-center transition-transform group-hover:scale-105 duration-200 shrink-0 ml-1`}
+            >
+              <Icon className="w-4 h-4" />
+            </div>
+          )}
+        </div>
 
-      <div className="relative z-10 flex items-baseline gap-2 flex-wrap min-w-0">
-        <span
-          className={`${getValueTypography()} text-slate-100 min-w-0`}
-          title={value !== undefined && value !== null ? String(value) : '--'}
-        >
-          {value !== undefined && value !== null ? value : '--'}
-        </span>
-        {unit && <span className="text-sm font-semibold text-slate-400 shrink-0">{unit}</span>}
+        <div className="relative z-10 flex items-baseline gap-2 flex-wrap min-w-0">
+          <span
+            className={`${getValueTypography()} text-slate-100 min-w-0`}
+            title={value !== undefined && value !== null ? String(value) : '--'}
+          >
+            {value !== undefined && value !== null ? value : '--'}
+          </span>
+          {unit && <span className="text-sm font-semibold text-slate-400 shrink-0">{unit}</span>}
+        </div>
       </div>
 
       {subtitle && (

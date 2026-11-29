@@ -22,14 +22,6 @@ export default function CpuHpa({ cpuHpaStatus, k8sStatus }) {
     cpuHpaStatus?.active_controller_name ||
     'KEDA Predictive Autoscaler (keda-hpa-target-app-predictive-scaledobject)';
 
-  const currentCpu =
-    cpuHpaStatus?.current_cpu_utilization_percent !== null &&
-    cpuHpaStatus?.current_cpu_utilization_percent !== undefined
-      ? (Number(cpuHpaStatus.current_cpu_utilization_percent) % 1 === 0
-          ? Number(cpuHpaStatus.current_cpu_utilization_percent).toFixed(0)
-          : Number(cpuHpaStatus.current_cpu_utilization_percent).toFixed(1))
-      : null;
-
   const targetCpu = cpuHpaStatus?.target_cpu_utilization_percent ?? 50;
   const currentReplicas =
     cpuHpaStatus?.current_replicas ??
@@ -40,11 +32,35 @@ export default function CpuHpa({ cpuHpaStatus, k8sStatus }) {
     cpuHpaStatus?.desired_replicas ??
     k8sStatus?.desired_replicas ??
     currentReplicas;
-  const minReplicas = cpuHpaStatus?.min_replicas ?? 1;
-  const maxReplicas = cpuHpaStatus?.max_replicas ?? 5;
+  const minReplicas = cpuHpaStatus?.min_replicas ?? k8sStatus?.min_replicas ?? 1;
+  const maxReplicas = cpuHpaStatus?.max_replicas ?? k8sStatus?.max_replicas ?? 10;
+
+  const liveUsagePct =
+    cpuHpaStatus?.cpu_utilization_percent !== null && cpuHpaStatus?.cpu_utilization_percent !== undefined
+      ? Number(cpuHpaStatus.cpu_utilization_percent)
+      : cpuHpaStatus?.raw_cpu_cores !== undefined && cpuHpaStatus?.raw_cpu_cores !== null && currentReplicas > 0
+      ? Math.round(((cpuHpaStatus.raw_cpu_cores) / (0.1 * currentReplicas)) * 1000) / 10
+      : k8sStatus?.cpu_usage_cores !== undefined && currentReplicas > 0
+      ? Math.round(((k8sStatus.cpu_usage_cores) / (0.1 * currentReplicas)) * 1000) / 10
+      : null;
+
+  const currentCpu =
+    cpuHpaStatus?.current_cpu_utilization_percent !== null &&
+    cpuHpaStatus?.current_cpu_utilization_percent !== undefined
+      ? (Number(cpuHpaStatus.current_cpu_utilization_percent) % 1 === 0
+          ? Number(cpuHpaStatus.current_cpu_utilization_percent).toFixed(0)
+          : Number(cpuHpaStatus.current_cpu_utilization_percent).toFixed(1))
+      : liveUsagePct !== null
+      ? (liveUsagePct % 1 === 0 ? liveUsagePct.toFixed(0) : liveUsagePct.toFixed(1))
+      : null;
+
   const rawCpuMillis =
-    cpuHpaStatus?.raw_cpu_cores !== undefined && cpuHpaStatus?.raw_cpu_cores !== null
+    cpuHpaStatus?.cpu_usage_millicores !== undefined && cpuHpaStatus?.cpu_usage_millicores !== null
+      ? Number(cpuHpaStatus.cpu_usage_millicores).toFixed(0)
+      : cpuHpaStatus?.raw_cpu_cores !== undefined && cpuHpaStatus?.raw_cpu_cores !== null
       ? (cpuHpaStatus.raw_cpu_cores * 1000).toFixed(0)
+      : k8sStatus?.cpu_usage_cores !== undefined
+      ? (k8sStatus.cpu_usage_cores * 1000).toFixed(0)
       : null;
 
   const conditions = cpuHpaStatus?.conditions || [];
@@ -118,8 +134,8 @@ export default function CpuHpa({ cpuHpaStatus, k8sStatus }) {
           )}
           <span>
             {isActiveController
-              ? 'Traditional CPU HPA is currently actively scaling Deployment/target-app.'
-              : `Standby Baseline: Target-app is managed by ${activeControllerName}. This CPU HPA serves as the comparison baseline.`}
+              ? 'CPU HPA controls scaling. Prophet predictions are informational only.'
+              : 'Predictive KEDA controls scaling using forecasted RPS. CPU utilization is monitored for resource analysis only.'}
           </span>
         </div>
         <span className="text-[11px] font-mono text-slate-400 shrink-0">
@@ -133,9 +149,16 @@ export default function CpuHpa({ cpuHpaStatus, k8sStatus }) {
           title="Current CPU Utilization"
           value={currentCpu !== null ? currentCpu : 'Unavailable'}
           unit={currentCpu !== null ? '%' : ''}
+          badge={
+            isActiveController ? (
+              <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                Active Scaling Metric
+              </span>
+            ) : null
+          }
           subtitle={
             currentCpu !== null
-              ? `Target: ${targetCpu}%${rawCpuMillis ? ` · Raw: ${rawCpuMillis}m` : ''}`
+              ? `${rawCpuMillis ? `Raw: ${rawCpuMillis}m` : '0m'} (${currentReplicas * 100}m request)`
               : 'Unavailable'
           }
           icon={Cpu}

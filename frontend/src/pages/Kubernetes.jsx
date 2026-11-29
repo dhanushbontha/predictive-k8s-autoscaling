@@ -17,7 +17,7 @@ export default function Kubernetes({ k8sStatus }) {
   const currentReplicas = k8sStatus?.current_replicas ?? k8sStatus?.available_replicas ?? pods.length ?? 1;
   const desiredReplicas = k8sStatus?.desired_replicas ?? 1;
   const availableReplicas = k8sStatus?.available_replicas ?? currentReplicas;
-  const maxReplicas = k8sStatus?.max_replicas ?? 5;
+  const maxReplicas = k8sStatus?.max_replicas ?? 10;
   const minReplicas = k8sStatus?.min_replicas ?? 1;
 
   const totalCpuCores = k8sStatus?.cpu_usage_cores ?? 0.0;
